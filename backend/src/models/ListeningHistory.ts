@@ -43,9 +43,13 @@ const ListeningHistorySchema: Schema = new Schema({
   },
 });
 
-// Index for efficient analytics queries
+// Indexes for the analytics aggregations and the history listing.
 ListeningHistorySchema.index({ userId: 1, playedAt: -1 });
 ListeningHistorySchema.index({ userId: 1, artistName: 1 });
+
+// Backs the dedupe lookup in `logPlay`, which runs on every recorded play and
+// would otherwise scan the user's whole history on each call.
+ListeningHistorySchema.index({ userId: 1, spotifyTrackId: 1, playedAt: -1 });
 
 export default mongoose.model<IListeningHistory>(
   "ListeningHistory",

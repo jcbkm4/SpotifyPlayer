@@ -1,82 +1,79 @@
 import { Request, Response } from "express";
-import ListeningHistory from "../models/ListeningHistory";
 import mongoose from "mongoose";
+import { z } from "zod";
+import ListeningHistory from "../models/ListeningHistory";
+import {
+  validatedBody,
+  validatedQuery,
+  spotifyTrackId,
+  pagination,
+} from "../middleware/validate";
 
-// @desc    Log a play event (called when a track starts playing)
+// ─── Schemas ─────────────────────────────────────────────────────
+export const logPlaySchema = z.object({
+  spotifyTrackId,
+  trackName: z.string().trim().min(1, "trackName is required").max(300),
+  artistName: z.string().trim().min(1, "artistName is required").max(300),
+  albumArt: z.string().trim().max(2000).optional().default(""),
+  durationMs: z.coerce.number().int().min(0).max(24 * 60 * 60 * 1000).optional().default(0),
+});
+
+export const historyQuerySchema = pagination;
+
+const userId = (req: Request): string => req.user!.id;
+
+/**
+ * Window within which a repeat of the same track is treated as the same play.
+ *
+ * The client logs a play whenever the visible track changes, which includes
+ * every remount — reloading the player page ten times on one song previously
+ * recorded ten plays and skewed every statistic derived from this collection.
+ */
+const DEDUPE_WINDOW_MS = 60 * 1000;
+
+// @desc    Record a play event
 // @route   POST /api/analytics/log
-export const logPlay = async (req: Request, res: Response) => {
-  const {
-    spotifyTrackId,
-    trackName,
-    artistName,
-    albumArt,
-    durationMs,
-  } = req.body;
-  const userId = req.user?.id;
+export const logPlay = async (req: Request, res: Response): Promise<void> => {
+  const body = validatedBody<z.infer<typeof logPlaySchema>>(req);
+  const uid = userId(req);
+  const now = new Date();
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
+  const recent = await ListeningHistory.findOne({
+    userId: uid,
+    spotifyTrackId: body.spotifyTrackId,
+    playedAt: { $gte: new Date(now.getTime() - DEDUPE_WINDOW_MS) },
+  })
+    .select("_id")
+    .lean();
+
+  if (recent) {
+    res.status(200).json({ deduplicated: true, id: recent._id });
     return;
   }
 
-  if (!spotifyTrackId || !trackName || !artistName) {
-    res
-      .status(400)
-      .json({
-        message:
-          "spotifyTrackId, trackName, and artistName are required",
-      });
-    return;
-  }
+  const entry = await ListeningHistory.create({
+    ...body,
+    userId: uid,
+    playedAt: now,
+  });
 
-  try {
-    const entry = await ListeningHistory.create({
-      userId,
-      spotifyTrackId,
-      trackName,
-      artistName,
-      albumArt: albumArt || "",
-      durationMs: durationMs || 0,
-      playedAt: new Date(),
-    });
-    res.status(201).json(entry);
-  } catch (error: any) {
-    console.error("Log Play Error:", error.message);
-    res.status(500).json({ message: "Failed to log play" });
-  }
+  res.status(201).json(entry);
 };
 
-// @desc    Get listening statistics for a user
+// @desc    Aggregated listening statistics
 // @route   GET /api/analytics/stats
-export const getStats = async (req: Request, res: Response) => {
-  const userId = req.user?.id;
+export const getStats = async (req: Request, res: Response): Promise<void> => {
+  const uid = new mongoose.Types.ObjectId(userId(req));
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
-    return;
-  }
-
-  try {
-    const uid = new mongoose.Types.ObjectId(userId as string);
-
-    // Run all aggregations in parallel
-    const [
-      totalPlays,
-      totalListeningTime,
-      topArtists,
-      topTracks,
-      recentActivity,
-    ] = await Promise.all([
-      // Total play count
+  const [totalPlays, totalListeningTime, topArtists, topTracks, recentActivity] =
+    await Promise.all([
       ListeningHistory.countDocuments({ userId: uid }),
 
-      // Total listening time (ms)
       ListeningHistory.aggregate([
         { $match: { userId: uid } },
         { $group: { _id: null, total: { $sum: "$durationMs" } } },
       ]),
 
-      // Top 5 artists by play count
       ListeningHistory.aggregate([
         { $match: { userId: uid } },
         {
@@ -88,17 +85,9 @@ export const getStats = async (req: Request, res: Response) => {
         },
         { $sort: { playCount: -1 } },
         { $limit: 5 },
-        {
-          $project: {
-            artistName: "$_id",
-            playCount: 1,
-            lastPlayed: 1,
-            _id: 0,
-          },
-        },
+        { $project: { artistName: "$_id", playCount: 1, lastPlayed: 1, _id: 0 } },
       ]),
 
-      // Top 5 tracks by play count
       ListeningHistory.aggregate([
         { $match: { userId: uid } },
         {
@@ -125,7 +114,6 @@ export const getStats = async (req: Request, res: Response) => {
         },
       ]),
 
-      // Last 7 days activity (plays per day)
       ListeningHistory.aggregate([
         {
           $match: {
@@ -135,9 +123,7 @@ export const getStats = async (req: Request, res: Response) => {
         },
         {
           $group: {
-            _id: {
-              $dateToString: { format: "%Y-%m-%d", date: "$playedAt" },
-            },
+            _id: { $dateToString: { format: "%Y-%m-%d", date: "$playedAt" } },
             count: { $sum: 1 },
             minutesListened: { $sum: { $divide: ["$durationMs", 60000] } },
           },
@@ -154,59 +140,38 @@ export const getStats = async (req: Request, res: Response) => {
       ]),
     ]);
 
-    const totalMs = totalListeningTime[0]?.total || 0;
-    const totalMinutes = Math.round(totalMs / 60000);
-    const totalHours = Math.round(totalMinutes / 60);
+  const totalMs = totalListeningTime[0]?.total ?? 0;
+  const totalMinutes = Math.round(totalMs / 60000);
 
-    res.json({
-      totalPlays,
-      totalMinutes,
-      totalHours,
-      topArtists,
-      topTracks,
-      recentActivity,
-    });
-  } catch (error: any) {
-    console.error("Stats Error:", error.message);
-    res.status(500).json({ message: "Failed to get stats" });
-  }
+  res.json({
+    totalPlays,
+    totalMinutes,
+    totalHours: Math.round(totalMinutes / 60),
+    topArtists,
+    topTracks,
+    recentActivity,
+  });
 };
 
-// @desc    Get listening history for a user (paginated)
+// @desc    Paginated listening history
 // @route   GET /api/analytics/history
-export const getHistory = async (req: Request, res: Response) => {
-  const userId = req.user?.id;
-  const { page = "1", limit = "20" } = req.query;
+export const getHistory = async (req: Request, res: Response): Promise<void> => {
+  // page/limit are schema-bounded, so `?limit=99999999` can no longer trigger
+  // an unbounded collection scan and `?page=abc` can no longer produce NaN.
+  const { page, limit } = validatedQuery<z.infer<typeof historyQuerySchema>>(req);
+  const filter = { userId: userId(req) };
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
-    return;
-  }
+  const [history, total] = await Promise.all([
+    ListeningHistory.find(filter)
+      .sort({ playedAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    ListeningHistory.countDocuments(filter),
+  ]);
 
-  try {
-    const pageNum = parseInt(page as string, 10);
-    const limitNum = parseInt(limit as string, 10);
-    const skip = (pageNum - 1) * limitNum;
-
-    const [history, total] = await Promise.all([
-      ListeningHistory.find({ userId })
-        .sort({ playedAt: -1 })
-        .skip(skip)
-        .limit(limitNum),
-      ListeningHistory.countDocuments({ userId }),
-    ]);
-
-    res.json({
-      history,
-      pagination: {
-        page: pageNum,
-        limit: limitNum,
-        total,
-        pages: Math.ceil(total / limitNum),
-      },
-    });
-  } catch (error: any) {
-    console.error("History Error:", error.message);
-    res.status(500).json({ message: "Failed to get history" });
-  }
+  res.json({
+    history,
+    pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+  });
 };

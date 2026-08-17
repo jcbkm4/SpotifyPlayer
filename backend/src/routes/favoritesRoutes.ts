@@ -1,26 +1,44 @@
 import express from "express";
 import { protect } from "../middleware/authMiddleware";
+import { validate } from "../middleware/validate";
+import asyncHandler from "../utils/asyncHandler";
 import {
   addFavorite,
   removeFavorite,
   getFavorites,
   checkFavorite,
+  checkFavoritesBatch,
+  addFavoriteSchema,
+  trackParamSchema,
+  favoritesQuerySchema,
+  batchCheckSchema,
 } from "../controllers/favoritesController";
 
 const router = express.Router();
 
 router.use(protect);
 
-// GET  /api/favorites          — Get all favorites for user
-router.get("/", getFavorites);
+router.get("/", validate({ query: favoritesQuerySchema }), asyncHandler(getFavorites));
 
-// POST /api/favorites          — Add to favorites
-router.post("/", addFavorite);
+router.post("/", validate({ body: addFavoriteSchema }), asyncHandler(addFavorite));
 
-// GET  /api/favorites/check/:trackId — Check if track is favorited
-router.get("/check/:trackId", checkFavorite);
+// Declared before `/check/:trackId` so the literal path wins the match.
+router.post(
+  "/check",
+  validate({ body: batchCheckSchema }),
+  asyncHandler(checkFavoritesBatch),
+);
 
-// DELETE /api/favorites/:trackId    — Remove from favorites
-router.delete("/:trackId", removeFavorite);
+router.get(
+  "/check/:trackId",
+  validate({ params: trackParamSchema }),
+  asyncHandler(checkFavorite),
+);
+
+router.delete(
+  "/:trackId",
+  validate({ params: trackParamSchema }),
+  asyncHandler(removeFavorite),
+);
 
 export default router;

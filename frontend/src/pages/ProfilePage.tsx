@@ -9,6 +9,8 @@ import {
   Stack,
   Chip,
   IconButton,
+  Snackbar,
+  Alert,
 } from "@mui/material";
 import {
   Person,
@@ -28,6 +30,7 @@ import {
 } from "@mui/icons-material";
 import { useAuth } from "../context/AuthContext";
 import { getStats, getSpotifyLoginUrl } from "../services/spotifyService";
+import { errorMessage } from "../services/apiClient";
 import { useNavigate } from "react-router-dom";
 import { keyframes } from "@emotion/react";
 import { useSpotifyConnection } from "../hooks/useSpotifyConnection";
@@ -49,26 +52,31 @@ const ProfilePage: React.FC = () => {
   const navigate = useNavigate();
   const [stats, setStats] = useState<any>(null);
   const [statsLoading, setStatsLoading] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
   const { profile, spotifyConnected, loading: profileLoading } =
-    useSpotifyConnection(user?._id);
+    useSpotifyConnection(Boolean(user));
 
   useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+
     const fetchStats = async () => {
-      if (!user) return;
       setStatsLoading(true);
       try {
-        const statsRes = await getStats(user._id).catch(() => null);
-        if (statsRes) {
-          setStats((statsRes as any).data);
-        }
-      } catch (err: any) {
-        console.error("Failed to load profile", err);
+        const { data } = await getStats();
+        if (!cancelled) setStats(data);
+      } catch {
+        // Stats are supplementary; the profile still renders without them.
+        if (!cancelled) setStats(null);
       } finally {
-        setStatsLoading(false);
+        if (!cancelled) setStatsLoading(false);
       }
     };
 
-    fetchStats();
+    void fetchStats();
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
   const handleConnect = async () => {
@@ -76,7 +84,7 @@ const ProfilePage: React.FC = () => {
     try {
       window.location.href = await getSpotifyLoginUrl();
     } catch (error) {
-      console.error("Failed to start Spotify login", error);
+      setNotice(errorMessage(error, "Could not start the Spotify connection."));
     }
   };
 
@@ -126,6 +134,17 @@ const ProfilePage: React.FC = () => {
           zIndex: 0,
         }}
       />
+
+      <Snackbar
+        open={Boolean(notice)}
+        autoHideDuration={6000}
+        onClose={() => setNotice(null)}
+        anchorOrigin={{ vertical: "top", horizontal: "center" }}
+      >
+        <Alert severity="warning" variant="filled" onClose={() => setNotice(null)}>
+          {notice}
+        </Alert>
+      </Snackbar>
 
       {/* Back Button */}
       <Container maxWidth="sm" sx={{ position: "relative", zIndex: 1, pt: 3 }}>

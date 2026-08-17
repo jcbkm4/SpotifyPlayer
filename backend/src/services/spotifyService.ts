@@ -1,90 +1,59 @@
-import axios from "axios";
-import querystring from "querystring";
-import User, { IUser } from "../models/User";
+import { spotifyRequest } from "./spotifyClient";
 
-export class SpotifyConnectionError extends Error {
-  code: string;
+export {
+  SpotifyNotConnectedError,
+  SpotifyNotConfiguredError,
+  isSpotifyNotConnected,
+  refreshAccessToken,
+  spotifyRequest,
+  translateSpotifyError,
+  exchangeCodeForTokens,
+  invalidateCredentials,
+  hasSpotifyLink,
+} from "./spotifyClient";
 
-  constructor(message: string, code = "SPOTIFY_NOT_CONNECTED") {
-    super(message);
-    this.name = "SpotifyConnectionError";
-    this.code = code;
-  }
+/** Retained for compatibility with existing imports. */
+export { SpotifyNotConnectedError as SpotifyConnectionError } from "./spotifyClient";
+
+export interface SpotifyArtist {
+  name: string;
 }
 
-// Helper: Actually hit the Spotify API to refresh
-export const refreshAccessToken = async (
-  user: IUser,
-): Promise<string | null> => {
-  try {
-    console.log("Refreshing Spotify Token...");
-    const response = await axios.post(
-      "https://accounts.spotify.com/api/token",
-      querystring.stringify({
-        grant_type: "refresh_token",
-        refresh_token: user.spotifyRefreshToken,
-      }),
-      {
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Authorization:
-            "Basic " +
-            Buffer.from(
-              process.env.SPOTIFY_CLIENT_ID +
-                ":" +
-                process.env.SPOTIFY_CLIENT_SECRET,
-            ).toString("base64"),
-        },
-      },
-    );
+export interface SpotifyImage {
+  url: string;
+  width?: number;
+  height?: number;
+}
 
-    const { access_token } = response.data;
+export interface CurrentlyPlaying {
+  is_playing?: boolean;
+  progress_ms?: number;
+  currently_playing_type?: string;
+  item?: {
+    id?: string;
+    name?: string;
+    duration_ms?: number;
+    artists?: SpotifyArtist[];
+    album?: { name?: string; images?: SpotifyImage[] };
+    images?: SpotifyImage[];
+  } | null;
+}
 
-    // Save new token
-    user.spotifyAccessToken = access_token;
-    await user.save();
+/**
+ * Fetches the user's currently playing item.
+ *
+ * Spotify answers 204 with an empty body when nothing is playing, which axios
+ * surfaces as `data === ""`. Normalising that to null here keeps the shape
+ * checks out of every caller.
+ */
+export const getCurrentlyPlaying = async (
+  userId: string,
+): Promise<CurrentlyPlaying | null> => {
+  const response = await spotifyRequest<CurrentlyPlaying | "">(userId, {
+    method: "get",
+    path: "/me/player/currently-playing",
+  });
 
-    return access_token;
-  } catch (error) {
-    console.error("Error refreshing token:", error);
-    return null;
-  }
-};
-
-// 3. Core Function: Get Currently Playing Track
-export const getCurrentlyPlaying = async (userId: string) => {
-  const user = await User.findById(userId);
-  if (!user || !user.spotifyAccessToken)
-    throw new SpotifyConnectionError("User not connected to Spotify");
-
-  let token = user.spotifyAccessToken;
-
-  try {
-    // Attempt 1: Fetch Data
-    const response = await axios.get(
-      "https://api.spotify.com/v1/me/player/currently-playing",
-      {
-        headers: { Authorization: `Bearer ${token}` },
-      },
-    );
-
-    return response.data;
-  } catch (error: any) {
-    // If 401 (Unauthorized), token is expired. Refresh and retry once.
-    if (error.response && error.response.status === 401) {
-      const newToken = await refreshAccessToken(user);
-      if (newToken) {
-        // Attempt 2: Retry with new token
-        const retryResponse = await axios.get(
-          "https://api.spotify.com/v1/me/player/currently-playing",
-          {
-            headers: { Authorization: `Bearer ${newToken}` },
-          },
-        );
-        return retryResponse.data;
-      }
-    }
-    // If it wasn't a 401 or refresh failed, throw error
-    throw error;
-  }
+  if (response.status === 204 || !response.data) return null;
+  return response.data as CurrentlyPlaying;
 };

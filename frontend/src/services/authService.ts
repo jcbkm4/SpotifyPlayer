@@ -1,58 +1,43 @@
-import axios from 'axios';
+import api, {
+  clearStoredUser,
+  readStoredUser,
+  writeStoredUser,
+  getToken,
+  StoredUser,
+} from "./apiClient";
 
-const API_BASE_URL =
-  process.env.REACT_APP_API_BASE_URL ||
-  (window.location.hostname === "localhost" ||
-  window.location.hostname === "127.0.0.1"
-    ? "http://127.0.0.1:8888/api"
-    : "/api");
-
-const API_URL = `${API_BASE_URL}/auth`;
-
-// Define response type
-interface AuthResponse {
-  token?: string;
-  user?: any;
+export interface AuthResponse extends StoredUser {
   message?: string;
 }
 
-// Configure Axios to save token to LocalStorage automatically
-const register = async (userData: any): Promise<AuthResponse> => {
-  const response = await axios.post<AuthResponse>(`${API_URL}/signup`, userData);
-  if (response.data.token) {
-    localStorage.setItem('user', JSON.stringify(response.data));
-  }
-  return response.data;
+export interface Credentials {
+  email: string;
+  password: string;
+}
+
+export interface SignupPayload extends Credentials {
+  name: string;
+}
+
+const register = async (payload: SignupPayload): Promise<AuthResponse> => {
+  const { data } = await api.post<AuthResponse>("/auth/signup", payload);
+  if (data.token) writeStoredUser(data);
+  return data;
 };
 
-const login = async (userData: any): Promise<AuthResponse> => {
-  const response = await axios.post<AuthResponse>(`${API_URL}/login`, userData);
-  if (response.data.token) {
-    localStorage.setItem('user', JSON.stringify(response.data));
-  }
-  return response.data;
+const login = async (credentials: Credentials): Promise<AuthResponse> => {
+  const { data } = await api.post<AuthResponse>("/auth/login", credentials);
+  if (data.token) writeStoredUser(data);
+  return data;
 };
 
-const logout = () => {
-  localStorage.removeItem('user');
-};
-
-const getCurrentUser = () => {
-  const userStr = localStorage.getItem('user');
-  if (userStr) return JSON.parse(userStr);
-  return null;
-};
-
-const getToken = () => {
-  const user = getCurrentUser();
-  return user?.token || null;
-};
+const logout = (): void => clearStoredUser();
 
 const authService = {
   register,
   login,
   logout,
-  getCurrentUser,
+  getCurrentUser: readStoredUser,
   getToken,
 };
 

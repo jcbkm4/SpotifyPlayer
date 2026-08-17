@@ -35,3 +35,11 @@ temp-*.js
 
 # Spotify Player build output
 /SpotifyPlayer
+
+# Contains a real user email — never commit
+backend/email-normalize-rollback.json
+
+# Env backups — hold real secrets
+.env.bak*
+**/.env.bak*
+*.bak

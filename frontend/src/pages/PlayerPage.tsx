@@ -1,8 +1,9 @@
-import React from "react";
-import { Box, CircularProgress, Container } from "@mui/material";
+import React, { useState } from "react";
+import { Alert, Box, CircularProgress, Container, Snackbar } from "@mui/material";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { getSpotifyLoginUrl } from "../services/spotifyService";
+import { errorMessage } from "../services/apiClient";
 import NowPlaying from "../components/Player/NowPlaying";
 import SpotifyConnectPrompt from "../components/Spotify/SpotifyConnectPrompt";
 import { useSpotifyConnection } from "../hooks/useSpotifyConnection";
@@ -10,7 +11,9 @@ import { useSpotifyConnection } from "../hooks/useSpotifyConnection";
 const PlayerPage: React.FC = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
-  const { spotifyConnected, loading } = useSpotifyConnection(user?._id);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const { spotifyConnected, loading } = useSpotifyConnection(Boolean(user));
 
   if (!user) return null;
 
@@ -18,12 +21,23 @@ const PlayerPage: React.FC = () => {
     try {
       window.location.href = await getSpotifyLoginUrl();
     } catch (error) {
-      console.error("Failed to start Spotify login", error);
+      setNotice(errorMessage(error, "Could not start the Spotify connection."));
     }
   };
 
   return (
     <Container maxWidth="lg" sx={{ mt: 8 }}>
+      <Snackbar
+        open={Boolean(notice)}
+        autoHideDuration={6000}
+        onClose={() => setNotice(null)}
+        anchorOrigin={{ vertical: "top", horizontal: "center" }}
+      >
+        <Alert severity="warning" variant="filled" onClose={() => setNotice(null)}>
+          {notice}
+        </Alert>
+      </Snackbar>
+
       {loading ? (
         <Box sx={{ display: "flex", justifyContent: "center", py: 10 }}>
           <CircularProgress sx={{ color: "#1DB954" }} />
@@ -36,7 +50,7 @@ const PlayerPage: React.FC = () => {
           onSecondaryAction={() => navigate("/dictionary")}
         />
       ) : (
-        <NowPlaying userId={user._id} />
+        <NowPlaying />
       )}
     </Container>
   );

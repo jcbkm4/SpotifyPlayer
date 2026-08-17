@@ -1,103 +1,108 @@
-import express, { Express, Request, Response, NextFunction } from "express";
-import cors from "cors";
-import dotenv from "dotenv";
-import fs from "fs";
-import path from "path";
+import type { Server } from "http";
+// `env` must be imported before anything that reads configuration: it loads the
+// .env file and validates the result, exiting the process if it is unusable.
+import { env } from "./config/env";
+import logger, { serializeError } from "./config/logger";
+import connectDB, { disconnectDB } from "./config/db";
+import createApp from "./app";
 
-// ─── Load environment variables FIRST ────────────────────────────
-const envCandidates = [
-  process.env.NODE_ENV === "production"
-    ? path.resolve(__dirname, "../.env.production")
-    : "",
-  path.resolve(__dirname, "../.env"),
-  path.resolve(process.cwd(), ".env"),
-  path.resolve(process.cwd(), "backend/.env"),
-].filter(Boolean);
+const app = createApp();
 
-for (const envPath of envCandidates) {
-  if (fs.existsSync(envPath)) {
-    dotenv.config({ path: envPath, override: true });
-    console.log(`✓ Loaded env from: ${envPath}`);
-    break;
+let server: Server | null = null;
+let shuttingDown = false;
+
+/**
+ * Drains the process on SIGTERM/SIGINT.
+ *
+ * Docker sends SIGTERM and waits ten seconds before SIGKILL. Without this the
+ * process dies mid-request, so every in-flight call fails on each deploy. Here
+ * the listener stops accepting connections, open requests finish, then the
+ * database connection closes.
+ */
+const shutdown = async (signal: string, exitCode = 0): Promise<void> => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+
+  logger.info("shutdown initiated", { signal });
+
+  // A stuck keep-alive connection must not hold the process open forever.
+  const forceExit = setTimeout(() => {
+    logger.error("graceful shutdown timed out, forcing exit");
+    process.exit(1);
+  }, 10_000);
+  forceExit.unref();
+
+  try {
+    if (server) {
+      await new Promise<void>((resolve, reject) => {
+        server!.close((err) => (err ? reject(err) : resolve()));
+      });
+      logger.info("http server closed");
+    }
+
+    await disconnectDB();
+    logger.info("database connection closed");
+
+    clearTimeout(forceExit);
+    process.exit(exitCode);
+  } catch (error) {
+    logger.error("error during shutdown", { error: serializeError(error) });
+    process.exit(1);
   }
+};
+
+const start = async (): Promise<void> => {
+  try {
+    // Awaited: accepting traffic before the database is reachable only produces
+    // a burst of 503s and a misleading "healthy" signal.
+    await connectDB();
+  } catch (error) {
+    logger.error("could not establish database connection, exiting", {
+      error: serializeError(error),
+    });
+    process.exit(1);
+  }
+
+  server = app.listen(env.PORT, () => {
+    logger.info("server listening", {
+      port: env.PORT,
+      environment: env.NODE_ENV,
+      spotifyEnabled: env.spotifyEnabled,
+      corsOrigins: env.corsOrigins,
+      envFile: env.loadedEnvFile ?? "(process environment)",
+    });
+  });
+
+  // Slightly above a typical 60s proxy idle timeout, so the proxy closes idle
+  // connections first and clients never see a truncated response.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+
+  server.on("error", (error) => {
+    logger.error("http server error", { error: serializeError(error) });
+    process.exit(1);
+  });
+};
+
+// ─── Process-level guards ────────────────────────────────────────
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+
+process.on("unhandledRejection", (reason) => {
+  // Node aborts the process on unhandled rejections by default; logging first
+  // means the cause is recoverable from the logs rather than a silent restart.
+  logger.error("unhandled promise rejection", { error: serializeError(reason) });
+  void shutdown("unhandledRejection", 1);
+});
+
+process.on("uncaughtException", (error) => {
+  logger.error("uncaught exception", { error: serializeError(error) });
+  void shutdown("uncaughtException", 1);
+});
+
+if (require.main === module) {
+  void start();
 }
 
-import connectDB from "./config/db";
-
-// ─── Import routes ───────────────────────────────────────────────
-import authRoutes from "./routes/authRoutes";
-import spotifyRoutes from "./routes/spotifyRoutes";
-import lyricsRoutes from "./routes/lyricsRoutes";
-import favoritesRoutes from "./routes/favoritesRoutes";
-import analyticsRoutes from "./routes/analyticsRoutes";
-
-// ─── Initialize express app ─────────────────────────────────────
-const app: Express = express();
-const PORT = process.env.PORT || 5000;
-
-// ─── Connect to database ────────────────────────────────────────
-connectDB();
-
-// ─── Global Middleware ───────────────────────────────────────────
-app.use(
-  cors({
-    origin: process.env.FRONTEND_URL || "http://localhost:3000",
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  }),
-);
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// ─── API Routes ──────────────────────────────────────────────────
-app.use("/api/auth", authRoutes);
-app.use("/api/spotify", spotifyRoutes);
-app.use("/api/lyrics", lyricsRoutes);
-app.use("/api/favorites", favoritesRoutes);
-app.use("/api/analytics", analyticsRoutes);
-
-// ─── Health & Info ───────────────────────────────────────────────
-app.get("/health", (_req: Request, res: Response) => {
-  res.status(200).json({ status: "OK", message: "Server is running" });
-});
-
-app.get("/", (_req: Request, res: Response) => {
-  res.status(200).json({
-    message: "Spotify App Backend API",
-    version: "1.0.0",
-    endpoints: {
-      auth: "/api/auth",
-      spotify: "/api/spotify",
-      lyrics: "/api/lyrics",
-      favorites: "/api/favorites",
-      analytics: "/api/analytics",
-      health: "/health",
-    },
-  });
-});
-
-// ─── Error handling middleware ────────────────────────────────────
-app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-  console.error("Error:", err.message || err);
-  res.status(err.status || 500).json({
-    message: err.message || "Internal Server Error",
-    ...(process.env.NODE_ENV === "development" && { stack: err.stack }),
-  });
-});
-
-// ─── 404 handler ─────────────────────────────────────────────────
-app.use((_req: Request, res: Response) => {
-  res.status(404).json({ message: "Route not found" });
-});
-
-// ─── Start server ────────────────────────────────────────────────
-app.listen(PORT, () => {
-  console.log(`\n🎵 Spotify App Backend Server`);
-  console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
-  console.log(`✓ Server running on: http://localhost:${PORT}`);
-  console.log(`✓ Environment: ${process.env.NODE_ENV || "development"}`);
-  console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
-});
-
+export { app, start, shutdown };
 export default app;

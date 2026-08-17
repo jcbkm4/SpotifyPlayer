@@ -5,7 +5,7 @@ import {
   Route,
   Navigate,
 } from "react-router-dom";
-import { Box, CssBaseline, ThemeProvider } from "@mui/material";
+import { Box, CircularProgress, CssBaseline, ThemeProvider } from "@mui/material";
 import { darkTheme } from "./theme/AppTheme";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import NavBar from "./components/Layout/NavBar";
@@ -24,19 +24,27 @@ import ProfilePage from "./pages/ProfilePage";
 import LandingPage from "./pages/LandingPage";
 import DictionaryPage from "./pages/DictionaryPage"; // <--- Import this
 
-// Protected Route Helper
+// Rendering nothing while the stored session is read produced a blank flash on
+// every load; a spinner makes the brief wait read as loading rather than broken.
+const RouteFallback = () => (
+  <Box sx={{ display: "flex", justifyContent: "center", pt: 12 }}>
+    <CircularProgress sx={{ color: "#1DB954" }} />
+  </Box>
+);
+
 const ProtectedRoute = ({ children }: { children: React.ReactElement }) => {
   const { user, isLoading } = useAuth();
-  if (isLoading) return null;
-  if (!user) return <Navigate to="/login" />;
+  if (isLoading) return <RouteFallback />;
+  // `replace` keeps the guarded URL out of history, so Back does not bounce
+  // the user between the login page and a page they cannot reach.
+  if (!user) return <Navigate to="/login" replace />;
   return children;
 };
 
-// Public Route Helper
 const PublicRoute = ({ children }: { children: React.ReactElement }) => {
   const { user, isLoading } = useAuth();
-  if (isLoading) return null;
-  if (user) return <Navigate to="/dashboard" />;
+  if (isLoading) return <RouteFallback />;
+  if (user) return <Navigate to="/dashboard" replace />;
   return children;
 };
 

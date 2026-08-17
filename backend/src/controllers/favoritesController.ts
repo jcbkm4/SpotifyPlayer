@@ -1,120 +1,128 @@
 import { Request, Response } from "express";
+import { z } from "zod";
 import Favorite from "../models/Favorite";
+import ApiError from "../utils/ApiError";
+import {
+  validatedBody,
+  validatedParams,
+  validatedQuery,
+  spotifyTrackId,
+  pagination,
+} from "../middleware/validate";
+
+// ─── Schemas ─────────────────────────────────────────────────────
+export const addFavoriteSchema = z.object({
+  spotifyTrackId,
+  trackName: z.string().trim().min(1, "trackName is required").max(300),
+  artistName: z.string().trim().min(1, "artistName is required").max(300),
+  albumName: z.string().trim().max(300).optional().default(""),
+  albumArt: z.string().trim().max(2000).optional().default(""),
+  trackUri: z.string().trim().max(200).optional().default(""),
+  durationMs: z.coerce.number().int().min(0).max(24 * 60 * 60 * 1000).optional().default(0),
+});
+
+export const trackParamSchema = z.object({ trackId: spotifyTrackId });
+
+export const favoritesQuerySchema = pagination;
+
+/**
+ * Bounded because it is the input to a single `$in` query — the client sends
+ * every track id on screen at once.
+ */
+export const batchCheckSchema = z.object({
+  trackIds: z.array(spotifyTrackId).min(1).max(100),
+});
+
+const userId = (req: Request): string => req.user!.id;
 
 // @desc    Add a track to favorites
 // @route   POST /api/favorites
-export const addFavorite = async (req: Request, res: Response) => {
-  const {
-    spotifyTrackId,
-    trackName,
-    artistName,
-    albumName,
-    albumArt,
-    trackUri,
-    durationMs,
-  } = req.body;
-  const userId = req.user?.id;
+export const addFavorite = async (req: Request, res: Response): Promise<void> => {
+  const body = validatedBody<z.infer<typeof addFavoriteSchema>>(req);
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
-    return;
-  }
+  const favorite = await Favorite.findOneAndUpdate(
+    { userId: userId(req), spotifyTrackId: body.spotifyTrackId },
+    { $set: { ...body, userId: userId(req) } },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
 
-  if (!spotifyTrackId || !trackName || !artistName) {
-    res.status(400).json({
-      message: "spotifyTrackId, trackName, and artistName are required",
-    });
-    return;
-  }
-
-  try {
-    // Upsert — won't duplicate if already favorited
-    const favorite = await Favorite.findOneAndUpdate(
-      { userId, spotifyTrackId },
-      {
-        userId,
-        spotifyTrackId,
-        trackName,
-        artistName,
-        albumName: albumName || "",
-        albumArt: albumArt || "",
-        trackUri: trackUri || "",
-        durationMs: durationMs || 0,
-      },
-      { upsert: true, new: true },
-    );
-
-    res.status(201).json(favorite);
-  } catch (error: any) {
-    console.error("Add Favorite Error:", error.message);
-    res.status(500).json({ message: "Failed to add favorite" });
-  }
+  res.status(201).json(favorite);
 };
 
 // @desc    Remove a track from favorites
 // @route   DELETE /api/favorites/:trackId
-export const removeFavorite = async (req: Request, res: Response) => {
-  const { trackId } = req.params;
-  const userId = req.user?.id;
+export const removeFavorite = async (req: Request, res: Response): Promise<void> => {
+  const { trackId } = validatedParams<z.infer<typeof trackParamSchema>>(req);
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
-    return;
-  }
+  const result = await Favorite.findOneAndDelete({
+    userId: userId(req),
+    spotifyTrackId: trackId,
+  });
 
-  try {
-    const result = await Favorite.findOneAndDelete({
-      userId,
-      spotifyTrackId: trackId,
-    });
+  if (!result) throw ApiError.notFound("Favorite not found");
 
-    if (!result) {
-      res.status(404).json({ message: "Favorite not found" });
-      return;
-    }
-
-    res.json({ message: "Removed from favorites" });
-  } catch (error: any) {
-    console.error("Remove Favorite Error:", error.message);
-    res.status(500).json({ message: "Failed to remove favorite" });
-  }
+  res.json({ message: "Removed from favorites", spotifyTrackId: trackId });
 };
 
-// @desc    Get all favorites for a user
+// @desc    List favorites
 // @route   GET /api/favorites
-export const getFavorites = async (req: Request, res: Response) => {
-  const userId = req.user?.id;
+export const getFavorites = async (req: Request, res: Response): Promise<void> => {
+  const { page, limit } = validatedQuery<z.infer<typeof favoritesQuerySchema>>(req);
+  const filter = { userId: userId(req) };
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
-    return;
-  }
+  const [favorites, total] = await Promise.all([
+    Favorite.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .lean(),
+    Favorite.countDocuments(filter),
+  ]);
 
-  try {
-    const favorites = await Favorite.find({ userId }).sort({ createdAt: -1 });
-    res.json(favorites);
-  } catch (error: any) {
-    console.error("Get Favorites Error:", error.message);
-    res.status(500).json([]);
-  }
+  res.json({
+    favorites,
+    pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+  });
 };
 
-// @desc    Check if a track is favorited
+// @desc    Check whether one track is favorited
 // @route   GET /api/favorites/check/:trackId
-export const checkFavorite = async (req: Request, res: Response) => {
-  const { trackId } = req.params;
-  const userId = req.user?.id;
+export const checkFavorite = async (req: Request, res: Response): Promise<void> => {
+  const { trackId } = validatedParams<z.infer<typeof trackParamSchema>>(req);
 
-  if (!userId) {
-    res.status(401).json({ message: "Not authorized" });
-    return;
-  }
+  const exists = await Favorite.exists({
+    userId: userId(req),
+    spotifyTrackId: trackId,
+  });
 
-  try {
-    const exists = await Favorite.exists({ userId, spotifyTrackId: trackId });
-    res.json({ isFavorited: !!exists });
-  } catch (error: any) {
-    console.error("Check Favorite Error:", error.message);
-    res.status(500).json({ isFavorited: false });
-  }
+  res.json({ isFavorited: Boolean(exists) });
+};
+
+// @desc    Check many tracks at once
+// @route   POST /api/favorites/check
+/**
+ * Replaces the per-track check the UI used to fan out.
+ *
+ * Rendering a 20-track list issued 20 separate HTTP requests, each with its own
+ * Mongo round trip — and browsers cap concurrent connections per host at six,
+ * so they queued into several waves. This answers the same question with one
+ * request and one indexed query.
+ */
+export const checkFavoritesBatch = async (req: Request, res: Response): Promise<void> => {
+  const { trackIds } = validatedBody<z.infer<typeof batchCheckSchema>>(req);
+
+  const found = await Favorite.find({
+    userId: userId(req),
+    spotifyTrackId: { $in: trackIds },
+  })
+    .select("spotifyTrackId")
+    .lean<Array<{ spotifyTrackId: string }>>();
+
+  const favorited = new Set(found.map((doc) => doc.spotifyTrackId));
+
+  res.json({
+    favorites: Object.fromEntries(
+      trackIds.map((id) => [id, favorited.has(id)]),
+    ),
+  });
 };

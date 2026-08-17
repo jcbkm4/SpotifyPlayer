@@ -221,7 +221,7 @@ const Signup: React.FC = () => {
               required
               value={formData.password}
               onChange={handleChange}
-              helperText="Must be at least 6 characters"
+              helperText="Must be at least 8 characters"
               InputProps={{
                 startAdornment: (
                   <InputAdornment position="start">
