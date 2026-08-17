@@ -1,22 +1,27 @@
 import express from "express";
 import { protect } from "../middleware/authMiddleware";
+import { validate } from "../middleware/validate";
+import asyncHandler from "../utils/asyncHandler";
 import {
   logPlay,
   getStats,
   getHistory,
+  logPlaySchema,
+  historyQuerySchema,
 } from "../controllers/analyticsController";
 
 const router = express.Router();
 
 router.use(protect);
 
-// POST /api/analytics/log       — Log a play event
-router.post("/log", logPlay);
+router.post("/log", validate({ body: logPlaySchema }), asyncHandler(logPlay));
 
-// GET  /api/analytics/stats     — Get aggregated stats
-router.get("/stats", getStats);
+router.get("/stats", asyncHandler(getStats));
 
-// GET  /api/analytics/history   — Get paginated play history
-router.get("/history", getHistory);
+router.get(
+  "/history",
+  validate({ query: historyQuerySchema }),
+  asyncHandler(getHistory),
+);
 
 export default router;

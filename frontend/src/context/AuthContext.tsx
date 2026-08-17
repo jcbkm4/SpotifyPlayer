@@ -1,54 +1,67 @@
-import React, { createContext, useState, useEffect, ReactNode, useContext } from 'react';
-import authService from '../services/authService';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  ReactNode,
+} from "react";
+import authService, { Credentials, SignupPayload } from "../services/authService";
+import { setSessionExpiredHandler, StoredUser } from "../services/apiClient";
 
 interface AuthContextType {
-  user: any;
+  user: StoredUser | null;
   isLoading: boolean;
-  login: (userData: any) => Promise<void>;
-  register: (userData: any) => Promise<void>;
+  login: (credentials: Credentials) => Promise<void>;
+  register: (payload: SignupPayload) => Promise<void>;
   logout: () => void;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<any>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true); // loading checked on mount
+  const [user, setUser] = useState<StoredUser | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
 
-  // Check for logged-in user on app start
   useEffect(() => {
-    const storedUser = authService.getCurrentUser();
-    if (storedUser) {
-      setUser(storedUser);
-    }
+    // `getCurrentUser` no longer throws on corrupt storage, so a bad value
+    // clears itself instead of breaking the whole app on mount.
+    setUser(authService.getCurrentUser());
     setIsLoading(false);
   }, []);
 
-  const login = async (userData: any) => {
-    const data = await authService.login(userData);
-    setUser(data);
-  };
-
-  const register = async (userData: any) => {
-    const data = await authService.register(userData);
-    setUser(data);
-  };
-
-  const logout = () => {
+  const logout = useCallback(() => {
     authService.logout();
     setUser(null);
-  };
+  }, []);
 
-  return (
-    <AuthContext.Provider value={{ user, isLoading, login, register, logout }}>
-      {children}
-    </AuthContext.Provider>
+  // When the api client exhausts its refresh attempt it reports here, so React
+  // state matches storage and the router redirects to login immediately rather
+  // than leaving the UI rendering empty data for an unauthenticated session.
+  useEffect(() => {
+    setSessionExpiredHandler(() => setUser(null));
+    return () => setSessionExpiredHandler(null);
+  }, []);
+
+  const login = useCallback(async (credentials: Credentials) => {
+    setUser(await authService.login(credentials));
+  }, []);
+
+  const register = useCallback(async (payload: SignupPayload) => {
+    setUser(await authService.register(payload));
+  }, []);
+
+  const value = useMemo(
+    () => ({ user, isLoading, login, register, logout }),
+    [user, isLoading, login, register, logout],
   );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };
 
-// Custom hook for easy access
-export const useAuth = () => {
+export const useAuth = (): AuthContextType => {
   const context = useContext(AuthContext);
-  if (!context) throw new Error('useAuth must be used within an AuthProvider');
+  if (!context) throw new Error("useAuth must be used within an AuthProvider");
   return context;
 };

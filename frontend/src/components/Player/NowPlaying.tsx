@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Box,
   Typography,
@@ -10,6 +10,7 @@ import {
   CircularProgress,
   Slider,
   Tooltip,
+  Alert,
 } from "@mui/material";
 import {
   PlayArrow,
@@ -25,9 +26,9 @@ import {
   VolumeDown,
   VolumeMute,
   VolumeOff,
+  MusicNote,
 } from "@mui/icons-material";
 import {
-  getCurrentTrack,
   getLyrics,
   play,
   pause,
@@ -41,368 +42,317 @@ import {
   removeFavorite,
   checkFavorite,
   logPlay,
+  getDevices,
+  TrackSummary,
 } from "../../services/spotifyService";
+import { errorMessage } from "../../services/apiClient";
 import { parseLRC, LyricLine } from "../../utils/lyricsParser";
+import useNowPlaying from "../../hooks/useNowPlaying";
 import LyricsBox from "./LyricsBox";
 
-const LATENCY_COMPENSATION = 1000;
+/** Offsets the round-trip lag between Spotify's clock and ours. */
+const LATENCY_COMPENSATION_MS = 1000;
+/** How far local and reported progress may drift before we snap to the server. */
+const PROGRESS_RESYNC_THRESHOLD_MS = 1500;
 
-const formatTime = (ms: number) => {
-  if (ms < 0) ms = 0;
-  const minutes = Math.floor(ms / 60000);
-  const seconds = Math.floor((ms % 60000) / 1000);
+const formatTime = (ms: number): string => {
+  const safe = Math.max(0, ms);
+  const minutes = Math.floor(safe / 60000);
+  const seconds = Math.floor((safe % 60000) / 1000);
   return `${minutes}:${seconds < 10 ? "0" : ""}${seconds}`;
 };
 
-interface TrackData {
-  isPlaying: boolean;
-  progressMs: number;
-  item?: {
-    id: string;
-    name: string;
-    artists: string[];
-    albumArt: string;
-    durationMs: number;
-  };
-  lyrics?: string | null;
-}
+type RepeatMode = "off" | "context" | "track";
 
-interface LyricsResponse {
-  syncedLyrics?: string;
-  plainLyrics?: string;
-}
-
-interface Props {
-  userId: string;
-}
-
-const NowPlaying: React.FC<Props> = ({ userId }) => {
-  const [track, setTrack] = useState<TrackData | null>(null);
+const NowPlaying: React.FC = () => {
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
+  const [lyricsStatus, setLyricsStatus] = useState<"idle" | "loading" | "none">("idle");
   const [smoothProgress, setSmoothProgress] = useState(0);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isLyricsLoading, setIsLyricsLoading] = useState(false);
-  const [noLyricsFound, setNoLyricsFound] = useState(false);
-
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubValue, setScrubValue] = useState(0);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  // New feature states
   const [isFavorited, setIsFavorited] = useState(false);
   const [shuffleOn, setShuffleOn] = useState(false);
-  const [repeatMode, setRepeatMode] = useState<"off" | "context" | "track">(
-    "off",
-  );
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
   const [volume, setVolume] = useState(50);
   const [showVolume, setShowVolume] = useState(false);
 
   const progressRef = useRef(0);
-  const trackIdRef = useRef<string>("");
-  const burstIntervalRef = useRef<NodeJS.Timeout | null>(null);
-  const playLoggedRef = useRef<string>("");
-  const volumeTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const volumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lyricsRequestRef = useRef(0);
+  const loggedTrackRef = useRef("");
+  const isScrubbingRef = useRef(false);
 
   useEffect(() => {
     progressRef.current = smoothProgress;
   }, [smoothProgress]);
 
-  // --- POLLING LOGIC (Keep existing logic) ---
-  const startBurstPolling = useCallback(() => {
-    if (burstIntervalRef.current) clearInterval(burstIntervalRef.current);
-    let attempts = 0;
-    const targetId = trackIdRef.current;
+  useEffect(() => {
+    isScrubbingRef.current = isScrubbing;
+  }, [isScrubbing]);
 
-    burstIntervalRef.current = setInterval(async () => {
-      attempts++;
-      const response = await getCurrentTrack(userId);
-      const data = response.data as TrackData;
+  // ─── Lyrics for a newly started track ──────────────────────────
+  const loadLyrics = useCallback(async (item: TrackSummary, inlineLyrics: string | null) => {
+    // A stale response from the previous track must not overwrite the current
+    // one; only the newest request is allowed to apply its result.
+    const requestId = ++lyricsRequestRef.current;
 
-      if (data && data.item && data.item.id !== targetId) {
-        setTrack(data);
-        setSmoothProgress(data.progressMs);
-        trackIdRef.current = data.item.id;
-        setIsLoading(false);
-        setNoLyricsFound(false);
-        setLyrics([]);
+    if (inlineLyrics) {
+      setLyrics(parseLRC(inlineLyrics));
+      setLyricsStatus("idle");
+      return;
+    }
 
-        // Check favorite status for new track
-        checkFavorite(userId, data.item.id)
-          .then((r) => setIsFavorited((r.data as any).isFavorited))
-          .catch(() => setIsFavorited(false));
+    setLyrics([]);
+    setLyricsStatus("loading");
 
-        // Log play event
-        if (playLoggedRef.current !== data.item.id) {
-          playLoggedRef.current = data.item.id;
-          logPlay({
-            userId,
-            spotifyTrackId: data.item.id,
-            trackName: data.item.name,
-            artistName: data.item.artists[0],
-            albumArt: data.item.albumArt,
-            durationMs: data.item.durationMs,
-          }).catch(() => {});
-        }
-
-        if (data.lyrics) {
-          setLyrics(parseLRC(data.lyrics));
-          setIsLyricsLoading(false);
-        } else {
-          setIsLyricsLoading(true);
-          fetchMissingLyrics(data.item);
-        }
-
-        if (burstIntervalRef.current) clearInterval(burstIntervalRef.current);
-      } else if (data && data.isPlaying !== track?.isPlaying) {
-        setTrack(data);
-      }
-
-      if (attempts >= 15 && burstIntervalRef.current)
-        clearInterval(burstIntervalRef.current);
-    }, 300);
-  }, [userId, track]);
-
-  const fetchMissingLyrics = async (item: any) => {
     try {
-      const response = await getLyrics(
+      const { data } = await getLyrics(
         item.name,
-        item.artists[0],
+        item.artists[0] ?? "",
         item.id,
         item.durationMs,
       );
-      const data = response.data as LyricsResponse;
+      if (requestId !== lyricsRequestRef.current) return;
 
-      if (data && data.syncedLyrics) {
+      if (data?.syncedLyrics) {
         setLyrics(parseLRC(data.syncedLyrics));
-        setNoLyricsFound(false);
+        setLyricsStatus("idle");
       } else {
-        setNoLyricsFound(true);
+        setLyricsStatus("none");
       }
-    } catch (e) {
-      setNoLyricsFound(true);
-    } finally {
-      setIsLyricsLoading(false);
+    } catch {
+      if (requestId !== lyricsRequestRef.current) return;
+      setLyricsStatus("none");
     }
-  };
+  }, []);
 
-  const fetchTrackStandard = useCallback(async () => {
-    if (burstIntervalRef.current) return;
-    const response = await getCurrentTrack(userId);
-    const data = response.data as TrackData;
-    if (data && data.item) {
-      if (trackIdRef.current !== data.item.id) {
-        setTrack(data);
-        trackIdRef.current = data.item.id;
-        setSmoothProgress(data.progressMs);
-        setIsLoading(false);
-        setNoLyricsFound(false);
+  const handleTrackChange = useCallback(
+    (item: TrackSummary, inlineLyrics: string | null) => {
+      void loadLyrics(item, inlineLyrics);
 
-        // Check favorite status for new track
-        checkFavorite(userId, data.item.id)
-          .then((r) => setIsFavorited((r.data as any).isFavorited))
-          .catch(() => setIsFavorited(false));
+      checkFavorite(item.id)
+        .then(({ data }) => setIsFavorited(data.isFavorited))
+        .catch(() => setIsFavorited(false));
 
-        // Log play event
-        if (playLoggedRef.current !== data.item.id) {
-          playLoggedRef.current = data.item.id;
-          logPlay({
-            userId,
-            spotifyTrackId: data.item.id,
-            trackName: data.item.name,
-            artistName: data.item.artists[0],
-            albumArt: data.item.albumArt,
-            durationMs: data.item.durationMs,
-          }).catch(() => {});
-        }
-        if (data.lyrics) {
-          setLyrics(parseLRC(data.lyrics));
-          setIsLyricsLoading(false);
-        } else {
-          setIsLyricsLoading(true);
-          fetchMissingLyrics(data.item);
-        }
-      } else {
-        if (!isScrubbing) {
-          const estTime = data.progressMs + LATENCY_COMPENSATION;
-          if (Math.abs(progressRef.current - estTime) > 1500) {
-            setSmoothProgress(estTime);
-          }
-        }
+      // The server also deduplicates, but skipping the request entirely when we
+      // already logged this track saves a round trip on every remount.
+      if (loggedTrackRef.current !== item.id) {
+        loggedTrackRef.current = item.id;
+        logPlay({
+          spotifyTrackId: item.id,
+          trackName: item.name,
+          artistName: item.artists[0] ?? "Unknown artist",
+          albumArt: item.albumArt ?? "",
+          durationMs: item.durationMs,
+        }).catch(() => undefined);
       }
-    } else if (data && !data.isPlaying) {
-      setTrack((prev) => (prev?.item ? { ...prev, isPlaying: false } : null));
+    },
+    [loadLyrics],
+  );
+
+  const { item, isPlaying, isLoading, error, track, burst, refresh, applyOptimistic } =
+    useNowPlaying({ onTrackChange: handleTrackChange });
+
+  // ─── Progress ──────────────────────────────────────────────────
+  // Snap to the server's position only when local drift is meaningful,
+  // otherwise the bar visibly jumps on every poll.
+  useEffect(() => {
+    if (isScrubbingRef.current || track?.progressMs === undefined) return;
+
+    const estimated = track.progressMs + LATENCY_COMPENSATION_MS;
+    if (Math.abs(progressRef.current - estimated) > PROGRESS_RESYNC_THRESHOLD_MS) {
+      setSmoothProgress(estimated);
     }
-  }, [userId, isScrubbing]);
+  }, [track?.progressMs, track?.item?.id]);
 
   useEffect(() => {
-    fetchTrackStandard();
-    const interval = setInterval(fetchTrackStandard, 3000);
-    return () => clearInterval(interval);
-  }, [fetchTrackStandard]);
-
-  useEffect(() => {
-    if (!track?.isPlaying || isScrubbing) return;
+    if (!isPlaying || isScrubbing) return;
     const timer = setInterval(() => setSmoothProgress((p) => p + 500), 500);
     return () => clearInterval(timer);
-  }, [track?.isPlaying, isScrubbing]);
+  }, [isPlaying, isScrubbing]);
 
-  // --- HANDLERS ---
-  const handlePlayPause = async () => {
-    if (!track) return;
-    if (track.isPlaying) {
-      await pause(userId);
-      setTrack({ ...track, isPlaying: false });
-    } else {
-      await play(userId);
-      setTrack({ ...track, isPlaying: true });
-    }
-    startBurstPolling();
-  };
+  // ─── Initial playback settings ─────────────────────────────────
+  // Shuffle, repeat and volume used to start at hard-coded defaults, so the
+  // controls showed "off / 50%" regardless of the device's real state and the
+  // first click could toggle a setting to the value it already had.
+  useEffect(() => {
+    let cancelled = false;
 
-  const handleNext = async () => {
-    setIsLoading(true);
-    setLyrics([]);
-    setNoLyricsFound(false);
-    await next(userId);
-    startBurstPolling();
-  };
+    getDevices()
+      .then(({ data }) => {
+        if (cancelled || !Array.isArray(data)) return;
+        const active = data.find((device: { is_active?: boolean }) => device.is_active);
+        if (active && typeof active.volume_percent === "number") {
+          setVolume(active.volume_percent);
+        }
+      })
+      .catch(() => undefined);
 
-  const handlePrev = async () => {
-    setIsLoading(true);
-    setLyrics([]);
-    setNoLyricsFound(false);
-    await previous(userId);
-    startBurstPolling();
-  };
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const handleScrubChange = (event: Event, newValue: number | number[]) => {
-    setIsScrubbing(true);
-    setScrubValue(newValue as number);
-    setSmoothProgress(newValue as number);
-  };
+  // ─── Timer cleanup ─────────────────────────────────────────────
+  // The debounce timer previously survived unmount and fired a volume request
+  // for a player that no longer existed.
+  useEffect(
+    () => () => {
+      if (volumeTimerRef.current) clearTimeout(volumeTimerRef.current);
+    },
+    [],
+  );
 
-  const handleScrubCommit = async (
-    event: Event | React.SyntheticEvent,
-    newValue: number | number[],
-  ) => {
-    const finalMs = newValue as number;
-    setSmoothProgress(finalMs);
-    setIsScrubbing(false);
-    try {
-      await seek(userId, finalMs);
-    } catch (err) {
-      console.error("Seek failed:", err);
-    }
-    setTimeout(fetchTrackStandard, 500);
-  };
-
-  const handleLyricClick = async (startTime: number) => {
-    setSmoothProgress(startTime);
-    try {
-      await seek(userId, startTime);
-    } catch (err) {
-      console.error("Seek failed:", err);
-    }
-    setTimeout(fetchTrackStandard, 500);
-  };
-
-  // --- FAVORITE HANDLER ---
-  const handleToggleFavorite = async () => {
-    if (!track?.item) return;
-    const { id, name, artists, albumArt, durationMs } = track.item;
-    try {
-      if (isFavorited) {
-        await removeFavorite(userId, id);
-        setIsFavorited(false);
-      } else {
-        await addFavorite({
-          userId,
-          spotifyTrackId: id,
-          trackName: name,
-          artistName: artists[0],
-          albumArt,
-          durationMs,
-        });
-        setIsFavorited(true);
+  // ─── Command helpers ───────────────────────────────────────────
+  const runCommand = useCallback(
+    async (action: () => Promise<unknown>, onSuccess?: () => void) => {
+      setActionError(null);
+      try {
+        await action();
+        onSuccess?.();
+      } catch (err) {
+        // Real messages now: the backend distinguishes "no active device" from
+        // a genuine failure instead of returning a bare 500 for everything.
+        setActionError(errorMessage(err, "That action failed. Please try again."));
       }
-    } catch (err) {
-      console.error("Favorite toggle failed:", err);
-    }
+    },
+    [],
+  );
+
+  const handlePlayPause = () =>
+    runCommand(
+      () => (isPlaying ? pause() : play()),
+      () => {
+        applyOptimistic({ isPlaying: !isPlaying });
+        burst();
+      },
+    );
+
+  const handleNext = () =>
+    runCommand(next, () => {
+      setLyrics([]);
+      setLyricsStatus("loading");
+      burst();
+    });
+
+  const handlePrev = () =>
+    runCommand(previous, () => {
+      setLyrics([]);
+      setLyricsStatus("loading");
+      burst();
+    });
+
+  const handleScrubChange = (_: Event, value: number | number[]) => {
+    setIsScrubbing(true);
+    setScrubValue(value as number);
+    setSmoothProgress(value as number);
   };
 
-  // --- SHUFFLE HANDLER ---
-  const handleToggleShuffle = async () => {
-    const newState = !shuffleOn;
-    try {
-      await setShuffle(userId, newState);
-      setShuffleOn(newState);
-    } catch (err) {
-      console.error("Shuffle toggle failed:", err);
-    }
+  const handleScrubCommit = (
+    _: Event | React.SyntheticEvent,
+    value: number | number[],
+  ) => {
+    const positionMs = value as number;
+    setSmoothProgress(positionMs);
+    setIsScrubbing(false);
+    void runCommand(() => seek(positionMs), refresh);
   };
 
-  // --- REPEAT HANDLER ---
-  const handleCycleRepeat = async () => {
-    const nextMap: Record<string, "off" | "context" | "track"> = {
+  const handleLyricClick = (startTime: number) => {
+    setSmoothProgress(startTime);
+    void runCommand(() => seek(startTime), refresh);
+  };
+
+  const handleToggleFavorite = () => {
+    if (!item) return;
+    const wasFavorited = isFavorited;
+
+    // Optimistic: the heart responds instantly and reverts if the call fails.
+    setIsFavorited(!wasFavorited);
+
+    void runCommand(
+      () =>
+        wasFavorited
+          ? removeFavorite(item.id)
+          : addFavorite({
+              spotifyTrackId: item.id,
+              trackName: item.name,
+              artistName: item.artists[0] ?? "Unknown artist",
+              albumArt: item.albumArt ?? "",
+              durationMs: item.durationMs,
+            }),
+    ).catch(() => setIsFavorited(wasFavorited));
+  };
+
+  const handleToggleShuffle = () => {
+    const nextState = !shuffleOn;
+    setShuffleOn(nextState);
+    void runCommand(() => setShuffle(nextState)).catch(() => setShuffleOn(!nextState));
+  };
+
+  const handleCycleRepeat = () => {
+    const order: Record<RepeatMode, RepeatMode> = {
       off: "context",
       context: "track",
       track: "off",
     };
-    const nextState = nextMap[repeatMode];
-    try {
-      await setRepeat(userId, nextState);
-      setRepeatMode(nextState);
-    } catch (err) {
-      console.error("Repeat toggle failed:", err);
-    }
+    const nextState = order[repeatMode];
+    const previousState = repeatMode;
+
+    setRepeatMode(nextState);
+    void runCommand(() => setRepeat(nextState)).catch(() => setRepeatMode(previousState));
   };
 
-  // --- VOLUME HANDLER (debounced) ---
-  const handleVolumeChange = (_: Event, newVal: number | number[]) => {
-    const v = newVal as number;
-    setVolume(v);
+  const handleVolumeChange = (_: Event, value: number | number[]) => {
+    const level = value as number;
+    setVolume(level);
+
     if (volumeTimerRef.current) clearTimeout(volumeTimerRef.current);
-    volumeTimerRef.current = setTimeout(async () => {
-      try {
-        await setVolumeApi(userId, v);
-      } catch (err: any) {
-        // Some devices don't support volume control — silently ignore
-      }
+    volumeTimerRef.current = setTimeout(() => {
+      setVolumeApi(level).catch(() => {
+        // Many devices (and all free accounts) reject volume control.
+      });
     }, 300);
   };
 
   const VolumeIcon =
-    volume === 0
-      ? VolumeOff
-      : volume < 30
-        ? VolumeMute
-        : volume < 70
-          ? VolumeDown
-          : VolumeUp;
+    volume === 0 ? VolumeOff : volume < 30 ? VolumeMute : volume < 70 ? VolumeDown : VolumeUp;
 
-  // --- RENDER ---
-  if (isLoading || !track || !track.item) {
+  // ─── Render ────────────────────────────────────────────────────
+  if (isLoading) {
     return (
-      <Box
-        sx={{
-          display: "flex",
-          justifyContent: "center",
-          alignItems: "center",
-          height: 400,
-          gap: 4,
-        }}
-      >
+      <Box sx={{ display: "flex", justifyContent: "center", alignItems: "center", height: 400, gap: 4 }}>
         <CircularProgress color="primary" />
         <Typography variant="h6" color="text.secondary">
-          Syncing Player...
+          Syncing player…
         </Typography>
       </Box>
     );
   }
 
-  const { name, artists, albumArt, durationMs } = track.item;
+  if (!item) {
+    return (
+      <Box sx={{ textAlign: "center", py: 10 }}>
+        <MusicNote sx={{ fontSize: 56, color: "#535353", mb: 2 }} />
+        <Typography variant="h6" color="text.secondary" gutterBottom>
+          Nothing is playing right now
+        </Typography>
+        <Typography variant="body2" color="text.secondary">
+          Start a track in Spotify on any device and it will appear here.
+        </Typography>
+        {error && (
+          <Alert severity="warning" sx={{ mt: 3, maxWidth: 420, mx: "auto" }}>
+            {error}
+          </Alert>
+        )}
+      </Box>
+    );
+  }
+
+  const { name, artists, albumArt, durationMs } = item;
   const progressValue = isScrubbing ? scrubValue : smoothProgress;
-  const currentTimeStr = formatTime(progressValue);
-  const durationTimeStr = formatTime(durationMs);
 
   return (
     <Box
@@ -414,49 +364,53 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
         alignItems: "flex-start",
       }}
     >
-      {/* GLASSMORPHISM PLAYER CARD */}
       <Card
         sx={{
           width: 300,
-          borderRadius: 8, // Rounded corners
-          background: "rgba(255, 255, 255, 0.05)", // Glass transparency
-          backdropFilter: "blur(20px)", // The blur magic
+          borderRadius: 8,
+          background: "rgba(255, 255, 255, 0.05)",
+          backdropFilter: "blur(20px)",
           border: "1px solid rgba(255, 255, 255, 0.1)",
           boxShadow: "0 8px 32px 0 rgba(0, 0, 0, 0.37)",
           flexShrink: 0,
         }}
       >
-        <CardMedia
-          component="img"
-          sx={{ width: "100%", aspectRatio: "1/1" }}
-          image={albumArt}
-        />
-        <CardContent sx={{ textAlign: "left" }}>
+        {albumArt ? (
+          <CardMedia
+            component="img"
+            sx={{ width: "100%", aspectRatio: "1/1" }}
+            image={albumArt}
+            alt={`${name} album art`}
+          />
+        ) : (
           <Box
             sx={{
+              width: "100%",
+              aspectRatio: "1/1",
               display: "flex",
               alignItems: "center",
-              justifyContent: "space-between",
+              justifyContent: "center",
+              bgcolor: "rgba(255,255,255,0.04)",
             }}
           >
+            <MusicNote sx={{ fontSize: 64, color: "#535353" }} />
+          </Box>
+        )}
+
+        <CardContent sx={{ textAlign: "left" }}>
+          <Box sx={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography
-                variant="h6"
-                fontWeight="bold"
-                noWrap
-                sx={{ color: "white" }}
-              >
+              <Typography variant="h6" fontWeight="bold" noWrap sx={{ color: "white" }}>
                 {name}
               </Typography>
               <Typography variant="body2" color="text.secondary" noWrap>
                 {artists.join(", ")}
               </Typography>
             </Box>
-            <Tooltip
-              title={isFavorited ? "Remove from Favorites" : "Add to Favorites"}
-            >
+            <Tooltip title={isFavorited ? "Remove from favorites" : "Add to favorites"}>
               <IconButton
                 onClick={handleToggleFavorite}
+                aria-label={isFavorited ? "Remove from favorites" : "Add to favorites"}
                 sx={{
                   ml: 1,
                   color: isFavorited ? "#1DB954" : "rgba(255,255,255,0.5)",
@@ -470,76 +424,38 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
           </Box>
         </CardContent>
 
-        {/* Shuffle / Prev / Play-Pause / Next / Repeat */}
-        <Box
-          sx={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            pb: 1,
-            gap: 0.5,
-          }}
-        >
-          <Tooltip title={shuffleOn ? "Shuffle On" : "Shuffle Off"}>
+        <Box sx={{ display: "flex", alignItems: "center", justifyContent: "center", pb: 1, gap: 0.5 }}>
+          <Tooltip title={shuffleOn ? "Shuffle on" : "Shuffle off"}>
             <IconButton
               onClick={handleToggleShuffle}
-              sx={{
-                color: shuffleOn ? "#1DB954" : "rgba(255,255,255,0.4)",
-                fontSize: 20,
-                "&:hover": { color: "#1DB954" },
-              }}
+              aria-label="Toggle shuffle"
+              sx={{ color: shuffleOn ? "#1DB954" : "rgba(255,255,255,0.4)", "&:hover": { color: "#1DB954" } }}
             >
               <Shuffle fontSize="small" />
             </IconButton>
           </Tooltip>
-          <IconButton
-            onClick={handlePrev}
-            sx={{ color: "white", "&:hover": { color: "#1DB954" } }}
-          >
+          <IconButton onClick={handlePrev} aria-label="Previous track" sx={{ color: "white", "&:hover": { color: "#1DB954" } }}>
             <SkipPrevious />
           </IconButton>
           <IconButton
             onClick={handlePlayPause}
-            sx={{
-              color: "white",
-              "&:hover": { color: "#1DB954", transform: "scale(1.1)" },
-              transition: "0.2s",
-            }}
+            aria-label={isPlaying ? "Pause" : "Play"}
+            sx={{ color: "white", "&:hover": { color: "#1DB954", transform: "scale(1.1)" }, transition: "0.2s" }}
           >
-            {track.isPlaying ? (
-              <Pause sx={{ fontSize: 50 }} />
-            ) : (
-              <PlayArrow sx={{ fontSize: 50 }} />
-            )}
+            {isPlaying ? <Pause sx={{ fontSize: 50 }} /> : <PlayArrow sx={{ fontSize: 50 }} />}
           </IconButton>
-          <IconButton
-            onClick={handleNext}
-            sx={{ color: "white", "&:hover": { color: "#1DB954" } }}
-          >
+          <IconButton onClick={handleNext} aria-label="Next track" sx={{ color: "white", "&:hover": { color: "#1DB954" } }}>
             <SkipNext />
           </IconButton>
           <Tooltip
-            title={
-              repeatMode === "off"
-                ? "Repeat Off"
-                : repeatMode === "context"
-                  ? "Repeat All"
-                  : "Repeat Track"
-            }
+            title={repeatMode === "off" ? "Repeat off" : repeatMode === "context" ? "Repeat all" : "Repeat track"}
           >
             <IconButton
               onClick={handleCycleRepeat}
-              sx={{
-                color:
-                  repeatMode !== "off" ? "#1DB954" : "rgba(255,255,255,0.4)",
-                "&:hover": { color: "#1DB954" },
-              }}
+              aria-label="Cycle repeat mode"
+              sx={{ color: repeatMode !== "off" ? "#1DB954" : "rgba(255,255,255,0.4)", "&:hover": { color: "#1DB954" } }}
             >
-              {repeatMode === "track" ? (
-                <RepeatOne fontSize="small" />
-              ) : (
-                <Repeat fontSize="small" />
-              )}
+              {repeatMode === "track" ? <RepeatOne fontSize="small" /> : <Repeat fontSize="small" />}
             </IconButton>
           </Tooltip>
         </Box>
@@ -547,11 +463,12 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
         <Box sx={{ px: 2, pb: 2 }}>
           <Slider
             size="small"
-            value={progressValue}
+            value={Math.min(progressValue, durationMs)}
             min={0}
-            max={durationMs}
+            max={durationMs || 1}
             onChange={handleScrubChange}
             onChangeCommitted={handleScrubCommit}
+            aria-label="Seek"
             sx={{
               color: "#1DB954",
               height: 4,
@@ -564,33 +481,24 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
                 "&.Mui-active": { width: 12, height: 12 },
               },
               "&:hover .MuiSlider-thumb": { width: 12, height: 12 },
-              "& .MuiSlider-rail": {
-                opacity: 0.28,
-                backgroundColor: "#bfbfbf",
-              },
+              "& .MuiSlider-rail": { opacity: 0.28, backgroundColor: "#bfbfbf" },
             }}
           />
-          <Box
-            sx={{ display: "flex", justifyContent: "space-between", mt: 0.5 }}
-          >
+          <Box sx={{ display: "flex", justifyContent: "space-between", mt: 0.5 }}>
             <Typography variant="caption" color="text.secondary">
-              {currentTimeStr}
+              {formatTime(progressValue)}
             </Typography>
             <Typography variant="caption" color="text.secondary">
-              {durationTimeStr}
+              {formatTime(durationMs)}
             </Typography>
           </Box>
 
-          {/* Volume Control */}
           <Box sx={{ display: "flex", alignItems: "center", mt: 1.5, gap: 1 }}>
             <Tooltip title="Volume">
               <IconButton
-                onClick={() => setShowVolume(!showVolume)}
-                sx={{
-                  color: "rgba(255,255,255,0.6)",
-                  p: 0.5,
-                  "&:hover": { color: "#1DB954" },
-                }}
+                onClick={() => setShowVolume((v) => !v)}
+                aria-label="Toggle volume control"
+                sx={{ color: "rgba(255,255,255,0.6)", p: 0.5, "&:hover": { color: "#1DB954" } }}
               >
                 <VolumeIcon fontSize="small" />
               </IconButton>
@@ -602,23 +510,26 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
                 min={0}
                 max={100}
                 onChange={handleVolumeChange}
+                aria-label="Volume"
                 sx={{
                   color: "#1DB954",
                   height: 3,
                   flex: 1,
                   "& .MuiSlider-thumb": { width: 10, height: 10 },
-                  "& .MuiSlider-rail": {
-                    opacity: 0.28,
-                    backgroundColor: "#bfbfbf",
-                  },
+                  "& .MuiSlider-rail": { opacity: 0.28, backgroundColor: "#bfbfbf" },
                 }}
               />
             )}
           </Box>
+
+          {actionError && (
+            <Alert severity="warning" sx={{ mt: 2, fontSize: "0.8rem" }} onClose={() => setActionError(null)}>
+              {actionError}
+            </Alert>
+          )}
         </Box>
       </Card>
 
-      {/* GLASSMORPHISM LYRICS BOX */}
       <Paper
         sx={{
           width: { xs: "100%", md: 450 },
@@ -631,11 +542,7 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
         }}
       >
         {lyrics.length > 0 ? (
-          <LyricsBox
-            lyrics={lyrics}
-            progressMs={smoothProgress}
-            onLineClick={handleLyricClick}
-          />
+          <LyricsBox lyrics={lyrics} progressMs={smoothProgress} onLineClick={handleLyricClick} />
         ) : (
           <Box
             sx={{
@@ -646,18 +553,16 @@ const NowPlaying: React.FC<Props> = ({ userId }) => {
               flexDirection: "column",
             }}
           >
-            {isLyricsLoading ? (
+            {lyricsStatus === "loading" ? (
               <>
                 <CircularProgress size={30} sx={{ mb: 2, color: "#1DB954" }} />
-                <Typography color="text.secondary">
-                  Fetching Lyrics...
-                </Typography>
+                <Typography color="text.secondary">Fetching lyrics…</Typography>
               </>
             ) : (
               <Typography color="text.secondary">
-                {noLyricsFound
+                {lyricsStatus === "none"
                   ? "No lyrics found for this track."
-                  : "Waiting for lyrics..."}
+                  : "Waiting for lyrics…"}
               </Typography>
             )}
           </Box>

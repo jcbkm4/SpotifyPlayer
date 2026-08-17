@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getProfile } from "../services/spotifyService";
 
-interface SpotifyProfile {
+export interface SpotifyProfile {
   display_name?: string;
   email?: string;
   images?: { url: string }[];
@@ -19,14 +19,24 @@ interface UseSpotifyConnectionResult {
 }
 
 export const useSpotifyConnection = (
-  userId?: string,
+  enabled: boolean = true,
 ): UseSpotifyConnectionResult => {
   const [profile, setProfile] = useState<SpotifyProfile | null>(null);
   const [spotifyConnected, setSpotifyConnected] = useState(false);
-  const [loading, setLoading] = useState(Boolean(userId));
+  const [loading, setLoading] = useState(enabled);
+
+  // Guards against a response arriving after unmount, which React warns about
+  // and which can overwrite state belonging to a newer request.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
-    if (!userId) {
+    if (!enabled) {
       setProfile(null);
       setSpotifyConnected(false);
       setLoading(false);
@@ -35,22 +45,26 @@ export const useSpotifyConnection = (
 
     setLoading(true);
     try {
-      const response = await getProfile(userId);
-      const data = response.data as SpotifyProfile;
-      const connected = Boolean(data?.display_name);
-      setProfile(connected ? data : null);
+      const { data } = await getProfile();
+      const connected = Boolean((data as SpotifyProfile)?.display_name);
+
+      if (!mounted.current) return;
+      setProfile(connected ? (data as SpotifyProfile) : null);
       setSpotifyConnected(connected);
     } catch {
+      if (!mounted.current) return;
       setProfile(null);
       setSpotifyConnected(false);
     } finally {
-      setLoading(false);
+      if (mounted.current) setLoading(false);
     }
-  }, [userId]);
+  }, [enabled]);
 
   useEffect(() => {
-    refresh();
+    void refresh();
   }, [refresh]);
 
   return { profile, spotifyConnected, loading, refresh };
 };
+
+export default useSpotifyConnection;

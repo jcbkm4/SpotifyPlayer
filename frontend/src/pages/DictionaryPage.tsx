@@ -12,6 +12,7 @@ import {
   Snackbar,
   ToggleButton,
   ToggleButtonGroup,
+  CircularProgress,
 } from "@mui/material";
 import { BinarySearchTree } from "../utils/bst/BST";
 import { RedBlackTree } from "../utils/bst/RedBlackTree";
@@ -20,14 +21,17 @@ import {
   getAllCachedSongs,
   addManualSong,
 } from "../services/spotifyService";
+import { errorMessage } from "../services/apiClient";
 import { useAuth } from "../context/AuthContext";
 
 interface LibrarySong {
   _id: string;
   trackName: string;
   artistName: string;
+  /** Server-computed, so the count can be shown without shipping the text. */
+  hasLyrics?: boolean;
+  /** Present only in the lazily-fetched second request. */
   plainLyrics?: string | null;
-  syncedLyrics?: string | null;
   isManual?: boolean;
 }
 
@@ -60,6 +64,13 @@ const DictionaryPage: React.FC = () => {
   // --- ANIMATION STATE ---
   const [isAnimating, setIsAnimating] = useState(false);
   const animationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  // --- LAZY LYRICS ---
+  // Held in a ref rather than state: fetching the bodies must not re-render the
+  // page or rebuild the tree, and the cache survives for the component's life so
+  // a second click on the Algorithms Lab costs nothing.
+  const lyricsCacheRef = useRef<LibrarySong[] | null>(null);
+  const [isLoadingLyrics, setIsLoadingLyrics] = useState(false);
 
   const refresh = () => setVersion((v) => v + 1);
 
@@ -124,12 +135,6 @@ const DictionaryPage: React.FC = () => {
     const accumulatedPath: string[] = [];
     for (let i = 0; i < path.length; i++) {
       accumulatedPath.push(path[i].key);
-      console.log(
-        "Highlighting path node:",
-        path[i].key,
-        "accumulated:",
-        accumulatedPath
-      );
       // Force synchronous render to ensure each step is visible
       flushSync(() => {
         setHighlightKeys([...accumulatedPath]);
@@ -142,12 +147,6 @@ const DictionaryPage: React.FC = () => {
 
     // Final highlight: show the newly inserted node in blue
     accumulatedPath.push(keyToInsert);
-    console.log(
-      "Final node:",
-      keyToInsert,
-      "all highlighted:",
-      accumulatedPath
-    );
     flushSync(() => {
       setHighlightKeys([...accumulatedPath]);
     });
@@ -160,29 +159,44 @@ const DictionaryPage: React.FC = () => {
     setIsAnimating(false);
   };
 
-  // --- 1. LOAD DATABASE ---
+  // --- 1. LOAD DATABASE (once) ---
+  // Fetched on mount only. This effect used to also depend on `buildMode`, so
+  // toggling between Title and Artist re-downloaded the entire lyrics corpus to
+  // produce a tree from data already sitting in state.
   useEffect(() => {
+    let cancelled = false;
+
     const loadDatabase = async () => {
       try {
-        const res = (await getAllCachedSongs()) as any;
+        // Names only — the tree reads `trackName` and `artistName` and nothing
+        // else. Lyric bodies are fetched on demand by `ensureLyricsLoaded`.
+        const res = (await getAllCachedSongs(false)) as any;
+        if (cancelled) return;
+
         const songs = (res.data || []) as LibrarySong[];
         setLibrarySongs(songs);
-        buildLibraryTree(songs);
-
-        refresh();
-        setAlertMsg(
-          `Loaded ${songs.length} songs by ${
-            buildMode === "TITLE" ? "Title" : "Artist"
-          }.`,
-        );
+        setAlertMsg(`Loaded ${songs.length} songs from the library.`);
         setAlertType("success");
       } catch (e) {
-        console.error(e);
+        if (cancelled) return;
+        setAlertMsg("Could not load the song library.");
+        setAlertType("error");
       }
     };
 
-    loadDatabase();
-  }, [buildLibraryTree, buildMode]);
+    void loadDatabase();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // --- 1b. REBUILD TREES when the data or the chosen key changes ---
+  // Purely local work over data already in memory — no network involved.
+  useEffect(() => {
+    if (librarySongs.length === 0) return;
+    buildLibraryTree(librarySongs);
+    refresh();
+  }, [librarySongs, buildLibraryTree]);
 
   // --- 2. INSERT ---
   const handleInsert = async () => {
@@ -216,8 +230,7 @@ const DictionaryPage: React.FC = () => {
       // Animate the insertion path
       await animateInsertionPath(keyToInsert);
     } catch (err) {
-      console.error(err);
-      setAlertMsg("Failed to save to DB.");
+      setAlertMsg(errorMessage(err, "Could not save that song."));
       setAlertType("error");
       setIsAnimating(false);
     }
@@ -242,7 +255,29 @@ const DictionaryPage: React.FC = () => {
     }
   };
 
-  // --- 4. LOAD CACHED LYRICS FROM DB ---
+  // --- 4. LOAD CACHED LYRICS FROM DB (lazily) ---
+  /**
+   * Fetches the lyric bodies, once, on first use.
+   *
+   * Only the two Algorithms Lab buttons tokenize lyric text, and the text is
+   * roughly 90% of the catalogue response — so requesting it on mount made
+   * every visitor to this public page download a quarter-megabyte most of them
+   * never touch. The names needed to draw the tree arrive without it.
+   */
+  const ensureLyricsLoaded = useCallback(async (): Promise<LibrarySong[]> => {
+    if (lyricsCacheRef.current) return lyricsCacheRef.current;
+
+    setIsLoadingLyrics(true);
+    try {
+      const res = (await getAllCachedSongs(true)) as any;
+      const songs = (res.data || []) as LibrarySong[];
+      lyricsCacheRef.current = songs;
+      return songs;
+    } finally {
+      setIsLoadingLyrics(false);
+    }
+  }, []);
+
   const loadLyricsFromDatabase = async (sorted: boolean) => {
     if (librarySongs.length === 0) {
       setAlertMsg("No cached songs found in the lyrics collection.");
@@ -250,7 +285,16 @@ const DictionaryPage: React.FC = () => {
       return;
     }
 
-    const words = tokenizeLyrics(librarySongs, sorted);
+    let withLyrics: LibrarySong[];
+    try {
+      withLyrics = await ensureLyricsLoaded();
+    } catch (err) {
+      setAlertMsg(errorMessage(err, "Could not load lyrics from the database."));
+      setAlertType("error");
+      return;
+    }
+
+    const words = tokenizeLyrics(withLyrics, sorted);
     if (words.length === 0) {
       setAlertMsg("No cached plain lyrics found in the database yet.");
       setAlertType("info");
@@ -288,12 +332,6 @@ const DictionaryPage: React.FC = () => {
     const accumulatedPath: string[] = [];
     for (let i = 0; i < path.length; i++) {
       accumulatedPath.push(path[i].key);
-      console.log(
-        "Searching path node:",
-        path[i].key,
-        "accumulated:",
-        accumulatedPath
-      );
       // Force synchronous render to ensure each step is visible
       flushSync(() => {
         setHighlightKeys([...accumulatedPath]);
@@ -346,8 +384,10 @@ const DictionaryPage: React.FC = () => {
     [librarySongs],
   );
   const lyricsDocumentCount = librarySongs.length;
+  // Uses the server-computed flag, so this count no longer requires the lyric
+  // text to be present in the response.
   const songsWithCachedLyrics = useMemo(
-    () => librarySongs.filter((song) => Boolean(song.plainLyrics)).length,
+    () => librarySongs.filter((song) => song.hasLyrics).length,
     [librarySongs],
   );
   const renderedNodeCount = countTreeNodes(currentTree.root);
@@ -568,18 +608,25 @@ const DictionaryPage: React.FC = () => {
               Algorithms Lab
             </Typography>
             <Stack spacing={1}>
+              {/* Disabled while the deferred fetch is in flight, so the first
+                  click reads as loading rather than as a dead button. */}
               <Button
                 size="small"
                 variant="outlined"
                 color="warning"
+                disabled={isLoadingLyrics}
+                startIcon={
+                  isLoadingLyrics ? <CircularProgress size={14} color="inherit" /> : null
+                }
                 onClick={() => loadLyricsFromDatabase(false)}
               >
-                Load DB Lyrics (Natural)
+                {isLoadingLyrics ? "Loading lyrics…" : "Load DB Lyrics (Natural)"}
               </Button>
               <Button
                 size="small"
                 variant="outlined"
                 color="error"
+                disabled={isLoadingLyrics}
                 onClick={() => loadLyricsFromDatabase(true)}
               >
                 Load DB Lyrics (Sorted)

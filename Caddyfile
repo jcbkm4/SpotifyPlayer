@@ -1,8 +1,40 @@
-{
-  email {$ACME_EMAIL}
-}
+# Host-level Caddy site block for this stack.
+#
+# This is a reference snippet for the Caddy instance running ON the droplet, not
+# a container in this compose project. docker-compose publishes the web service
+# to 127.0.0.1:${WEB_PORT} (8081 by default), and Caddy terminates TLS in front
+# of it.
+#
+# The previous version proxied to `web:80`, a hostname that only resolves inside
+# the compose network — so it could never have worked from a host-level Caddy,
+# and the port has since moved to 8080 inside the container anyway.
+#
+# Append this to /etc/caddy/Caddyfile (or import it) and run:
+#   caddy validate --config /etc/caddy/Caddyfile
+#   systemctl reload caddy
 
 {$DOMAIN} {
-  encode gzip zstd
-  reverse_proxy web:80
+	encode gzip zstd
+
+	reverse_proxy 127.0.0.1:{$WEB_PORT:8081} {
+		header_up X-Forwarded-Proto {scheme}
+
+		# Comfortably above the backend's own upstream budgets so a slow
+		# Spotify call surfaces as the app's error, not an opaque 502.
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
+	}
+
+	# The readiness probe is for operators, not the public internet.
+	@readiness path /health/ready
+	respond @readiness 404
+
+	log {
+		output file /var/log/caddy/spotify.log {
+			roll_size 10MiB
+			roll_keep 5
+		}
+	}
 }

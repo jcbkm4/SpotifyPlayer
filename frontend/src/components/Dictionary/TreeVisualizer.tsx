@@ -56,11 +56,28 @@ const TreeVisualizer: React.FC<Props> = ({
 
     const positionMap = new Map<number, { x: number; y: number }>();
 
+    /**
+     * Subtree widths, memoised.
+     *
+     * `calculatePositions` asks for the width of every node's left subtree as it
+     * descends, and the uncached version recomputed that subtree from scratch on
+     * each request — making layout O(n²) and visibly janky once the tree held a
+     * few hundred nodes. Each width is now computed once.
+     */
+    const widthCache = new Map<number, number>();
+
     const getSubtreeWidth = (node: TreeNode | null): number => {
       if (!node) return 0;
-      const leftW = getSubtreeWidth(node.left);
-      const rightW = getSubtreeWidth(node.right);
-      return Math.max(MIN_NODE_GAP, leftW + rightW + 40);
+
+      const cached = widthCache.get(node._id);
+      if (cached !== undefined) return cached;
+
+      const width = Math.max(
+        MIN_NODE_GAP,
+        getSubtreeWidth(node.left) + getSubtreeWidth(node.right) + 40,
+      );
+      widthCache.set(node._id, width);
+      return width;
     };
 
     const calculatePositions = (node: TreeNode, startX: number, y: number) => {

@@ -1,6 +1,12 @@
 node_modules
 build
+coverage
+.git
+.gitignore
 .env
 .env.local
 .env.production
 npm-debug.log*
+yarn-error.log*
+.DS_Store
+README.md

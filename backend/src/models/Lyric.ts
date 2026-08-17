@@ -18,8 +18,9 @@ const LyricSchema: Schema = new Schema(
     spotifyTrackId: {
       type: String,
       required: true,
+      // `unique` builds the index on its own — pairing it with `index: true`
+      // declared the same index twice and warned on every boot.
       unique: true,
-      index: true,
     },
     trackName: {
       type: String,
